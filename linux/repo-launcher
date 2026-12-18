@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# Pick a local, GitHub, or OneDev repo in fuzzel and clone it if needed.
+# Open it in `ide` via foot when available, or use VS Code (`code`).
+#
+#   GitHub:  owner/repo                 → ~/repos/owner/repo                 (gh, SSH)
+#   OneDev:  host/group/proj            → ~/repos/host/group/proj           (tod + REST API, SSH)
+#
+# GitHub and OneDev are enabled independently when configured.
+set -uo pipefail
+
+REPOS_DIR="${REPOS_DIR:-$HOME/repos}"
+export PATH="$HOME/.local/bin:$PATH"
+EDITOR_CMD="${REPO_LAUNCHER_EDITOR:-}"
+if [[ -z $EDITOR_CMD ]]; then
+  if command -v ide >/dev/null && command -v foot >/dev/null; then
+    EDITOR_CMD=ide
+  else
+    EDITOR_CMD=code
+  fi
+fi
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/repo-launcher"
+REPO_CACHE="$CACHE_DIR/repos.tsv"       # GitHub: full_name \t description
+OWNER_CACHE="$CACHE_DIR/owners.txt"     # GitHub: your login first, then your orgs
+HISTORY="$CACHE_DIR/history.tsv"        # last opened here: epoch \t name
+TOD_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/tod/config"
+CREATE_ENTRY="+  Create new repository"
+TOP_LEVEL="(top level)"
+LOCAL_MARK="●"
+REMOTE_MARK="○"
+
+notify() { notify-send -a "Repositories" "$@" 2>/dev/null || true; }
+die()    { printf '%s\n' "$1" >&2; notify -u critical "Repositories" "$1"; exit 1; }
+menu()   { fuzzel --dmenu --width 80 "$@"; }
+
+for cmd in git fuzzel flock setsid "$EDITOR_CMD"; do
+  command -v "$cmd" >/dev/null || die "'$cmd' is not installed"
+done
+[[ $EDITOR_CMD != ide ]] || command -v foot >/dev/null || die "'foot' is not installed"
+github=0 onedev=0
+command -v gh >/dev/null && gh auth status >/dev/null 2>&1 && github=1
+ONEDEV_HOST=""
+if command -v tod >/dev/null; then
+  ONEDEV_SERVER=${ONEDEV_SERVER_URL:-$(sed -n 's/^server-url=//p' "$TOD_CONFIG" 2>/dev/null)}
+  if [[ $ONEDEV_SERVER =~ ^https?://([A-Za-z0-9.-]+)(:[0-9]+)?(/.*)?$ ]]; then
+    ONEDEV_HOST=${BASH_REMATCH[1]}
+    if [[ -n ${ONEDEV_ACCESS_TOKEN:-} ]] || grep -q '^access-token=.' "$TOD_CONFIG" 2>/dev/null; then
+      onedev=1
+      for cmd in curl jq; do
+        command -v "$cmd" >/dev/null || die "'$cmd' is required for OneDev"
+      done
+    fi
+  fi
+fi
+ONEDEV_CACHE="$CACHE_DIR/onedev-$ONEDEV_HOST.tsv"     # host/path \t id \t description
+ONEDEV_ALL="$CACHE_DIR/onedev-$ONEDEV_HOST-all.tsv"   # possible parents: path \t id
+mkdir -p "$CACHE_DIR" "$REPOS_DIR" || die "Could not create the repository or cache directory"
+
+# OneDev REST API with the token from tod's config. Usage: onedev_api METHOD PATH [JSON]
+onedev_api() {
+  local token
+  token=${ONEDEV_ACCESS_TOKEN:-$(sed -n 's/^access-token=//p' "$TOD_CONFIG")}
+  curl -fsS -X "$1" -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+       ${3:+--data "$3"} "${ONEDEV_SERVER%/}/~api/$2"
+}
+
+refresh_github() {
+  local tmp
+  tmp=$(mktemp "$CACHE_DIR/repos.XXXX")
+  # Your repos plus every repo of the orgs you belong to, most recently pushed first.
+  if gh api --paginate \
+       'user/repos?affiliation=owner,organization_member&sort=pushed&per_page=100' \
+       --jq '.[] | [.full_name, (.description // "" | gsub("[\t\n]"; " "))] | @tsv' \
+       >"$tmp"; then
+    mv "$tmp" "$REPO_CACHE"
+  else
+    rm -f "$tmp"
+  fi
+  { gh api user --jq .login && gh api --paginate user/orgs --jq '.[].login'; } \
+    >"$OWNER_CACHE.tmp" && mv "$OWNER_CACHE.tmp" "$OWNER_CACHE"
+}
+
+refresh_onedev() {
+  local pages offset=0 page n
+  pages=$(mktemp "$CACHE_DIR/onedev.XXXX")
+  while :; do   # the API returns at most 100 per call
+    page=$(tod project list --count 100 --offset "$offset" \
+             --query 'order by "Last Activity Date" desc' 2>/dev/null) || { rm -f "$pages"; return; }
+    printf '%s\n' "$page" >>"$pages"
+    n=$(jq length <<<"$page")
+    (( n == 100 )) || break
+    offset=$((offset + 100))
+  done
+  # A project that has sub-projects is usually just a group: list it only once it has commits
+  # (then it has a default branch), so its clone doesn't end up around its children's.
+  jq -rs --arg host "$ONEDEV_HOST" 'add | ([.[].parentPath | select(.)] | unique) as $parents
+      | .[] | select(.codeManagement)
+      | select((.path | IN($parents[]) | not) or .defaultBranch != null)
+      | ["\($host)/\(.path)", .id, (.description // "" | gsub("[\t\n]"; " "))] | @tsv' \
+      "$pages" >"$ONEDEV_CACHE.tmp" && mv "$ONEDEV_CACHE.tmp" "$ONEDEV_CACHE"
+  jq -rs 'add | sort_by(.path) | .[] | [.path, .id] | @tsv' "$pages" \
+      >"$ONEDEV_ALL.tmp" && mv "$ONEDEV_ALL.tmp" "$ONEDEV_ALL"
+  rm -f "$pages"
+}
+
+refresh_cache() {
+  (
+    flock -n 9 || exit 0
+    (( github )) && refresh_github &
+    (( onedev )) && refresh_onedev &
+    wait
+  ) 9>"$CACHE_DIR/.lock"
+}
+
+# The SSH clone address OneDev reports for a project (its configured SSH root URL).
+onedev_clone_url() {
+  local path=${1#"$ONEDEV_HOST/"} id
+  id=$(awk -F'\t' -v n="$1" '$1 == n { print $2 }' "$ONEDEV_CACHE" 2>/dev/null)
+  [[ -n $id ]] || id=$(tod project get "$path" 2>/dev/null | jq -r '.id // empty')
+  [[ -n $id ]] && onedev_api GET "projects/$id/clone-url" 2>/dev/null | jq -er '.ssh' && return
+  echo "ssh://$ONEDEV_HOST/$path.git"
+}
+
+open_repo() {
+  local name=$1 path="$REPOS_DIR/$1" err clone_failed=0
+  [[ $name == */* && /$name/ != */./* && /$name/ != */../* ]] || die "Invalid repository path: $name"
+  if [[ ! -d $path/.git ]]; then
+    if [[ -n $ONEDEV_HOST && $name == "$ONEDEV_HOST/"* ]]; then
+      (( onedev )) || die "Run 'tod config set' to clone OneDev repositories"
+    else
+      (( github )) || die "Run 'gh auth login' to clone GitHub repositories"
+    fi
+    notify "Cloning $name…"
+    mkdir -p "$(dirname "$path")" || die "Could not create a directory for $name"
+    # No terminal here: never let ssh/git stop to ask a question, fail with a message instead.
+    export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10"
+    if [[ -n $ONEDEV_HOST && $name == "$ONEDEV_HOST/"* ]]; then
+      err=$(git clone "$(onedev_clone_url "$name")" "$path" 2>&1) || clone_failed=1
+    else
+      err=$(gh repo clone "$name" "$path" 2>&1) || clone_failed=1
+    fi
+    if (( clone_failed )); then
+      local d                                    # don't leave empty folders behind
+      d=$(dirname "$path")
+      while [[ $d != "$REPOS_DIR" ]] && rmdir "$d" 2>/dev/null; do d=$(dirname "$d"); done
+      printf '%s\n' "$err" >"$CACHE_DIR/last-error.log"
+      die "Clone of $name failed:
+$(grep -vE '^(Cloning into|failed to run git)' <<<"$err" | head -n 3)"
+    fi
+  fi
+  { awk -F'\t' -v n="$name" '$2 != n' "$HISTORY" 2>/dev/null; printf '%s\t%s\n' "$(date +%s)" "$name"; } \
+    >"$HISTORY.tmp" && mv "$HISTORY.tmp" "$HISTORY"
+  if [[ $EDITOR_CMD == ide ]]; then
+    setsid -f foot --working-directory="$path" ide >/dev/null 2>&1
+  else
+    setsid -f "$EDITOR_CMD" "$path" >/dev/null 2>&1
+  fi
+}
+
+create_onedev() {
+  local parent name parent_id body id
+  parent=$({ echo "$TOP_LEVEL"; cut -f1 "$ONEDEV_ALL" 2>/dev/null; } \
+           | menu --prompt "Parent project on $ONEDEV_HOST › ") || exit 0
+  [[ -n $parent ]] || exit 0
+  [[ $parent == "$TOP_LEVEL" ]] && parent=""
+  name=$(menu --prompt-only "Name for $ONEDEV_HOST/${parent:+$parent/} › " </dev/null) || exit 0
+  name=${name// /-}
+  [[ -n $name ]] || exit 0
+  [[ $name =~ ^[A-Za-z0-9._-]+$ && $name != . && $name != .. ]] || die "Invalid repository name: $name"
+  if [[ -n $parent ]]; then
+    parent_id=$(awk -F'\t' -v p="$parent" '$1 == p { print $2 }' "$ONEDEV_ALL")
+    [[ -n $parent_id ]] || die "Unknown parent project: $parent"
+  fi
+  body=$(jq -nc --arg n "$name" --arg p "${parent_id:-}" \
+    '{name: $n, codeManagement: true, issueManagement: true, packManagement: true}
+     + (if $p == "" then {} else {parentId: ($p | tonumber)} end)')
+  if ! id=$(onedev_api POST projects "$body" 2>&1); then
+    die "Could not create $ONEDEV_HOST/${parent:+$parent/}$name: $id"
+  fi
+  notify "Created $ONEDEV_HOST/${parent:+$parent/}$name"
+  # Cache it now so open_repo finds its id for the clone address.
+  printf '%s\t%s\t\n' "$ONEDEV_HOST/${parent:+$parent/}$name" "$id" >>"$ONEDEV_CACHE"
+  open_repo "$ONEDEV_HOST/${parent:+$parent/}$name"
+  refresh_cache &
+}
+
+create_repo() {
+  [[ -s $OWNER_CACHE || -s $ONEDEV_ALL ]] || refresh_cache
+  local owner name visibility visibility_opts=$'private\npublic'
+  owner=$({ (( github )) && cat "$OWNER_CACHE" 2>/dev/null; (( onedev )) && echo "$ONEDEV_HOST"; } \
+          | menu --prompt "Owner › ") || exit 0
+  [[ -n $owner ]] || exit 0
+  if [[ $owner == "$ONEDEV_HOST" ]]; then
+    create_onedev
+    return
+  fi
+  name=$(menu --prompt-only "Name for $owner/ › " </dev/null) || exit 0
+  name=${name// /-}   # spaces → dashes
+  [[ -n $name ]] || exit 0
+  [[ $name =~ ^[A-Za-z0-9._-]+$ && $name != . && $name != .. ]] || die "Invalid repository name: $name"
+  # 'internal' only exists for organisation repos (Enterprise).
+  [[ $owner != "$(head -n1 "$OWNER_CACHE")" ]] && visibility_opts+=$'\ninternal'
+  visibility=$(menu --prompt "Visibility › " <<<"$visibility_opts") || exit 0
+  [[ -n $visibility ]] || exit 0
+
+  if ! err=$(gh repo create "$owner/$name" "--$visibility" 2>&1); then
+    die "Could not create $owner/$name: ${err##*$'\n'}"
+  fi
+  notify "Created $owner/$name ($visibility)"
+  open_repo "$owner/$name"
+  refresh_cache &
+}
+
+# First run: nothing cached yet, so fetch synchronously.
+if { (( github )) && [[ ! -e $REPO_CACHE ]]; } || { (( onedev )) && [[ ! -e $ONEDEV_CACHE ]]; }; then
+  notify "Fetching your repositories…"
+  refresh_cache
+  if (( github )) && [[ ! -f $REPO_CACHE ]]; then notify "Could not fetch repositories from GitHub"; fi
+  if (( onedev )) && [[ ! -f $ONEDEV_CACHE ]]; then notify "Could not fetch repositories from $ONEDEV_HOST"; fi
+elif (( github || onedev )); then
+  refresh_cache &   # keep the list fresh for next time
+fi
+
+# When a clone was last used: opened from here, or touched by git (commit, checkout, add, fetch).
+last_used() {
+  local t=${opened[$1]:-0} f m
+  for f in index logs/HEAD FETCH_HEAD; do
+    m=$(stat -c %Y "$REPOS_DIR/$1/.git/$f" 2>/dev/null) && (( m > t )) && t=$m
+  done
+  echo "$t"
+}
+
+# Build the menu: create entry, clones here (last used first), then the rest (GitHub, then
+# OneDev, each most recently active first).
+build_list() {
+  if (( github || onedev )); then echo "$CREATE_ENTRY"; fi
+  declare -A opened=()
+  local when name line entries
+  [[ -f $HISTORY ]] && while IFS=$'\t' read -r when name; do opened[$name]=$when; done <"$HISTORY"
+  entries=$(list_entries)
+  while IFS= read -r line; do
+    [[ $line == "$LOCAL_MARK  "* ]] || continue
+    name=${line#"$LOCAL_MARK  "}; name=${name%%   — *}
+    printf '%s\t%s\n' "$(last_used "$name")" "$line"
+  done <<<"$entries" | sort -t$'\t' -s -k1,1nr | cut -f2-
+  grep -v "^$LOCAL_MARK  " <<<"$entries"
+  return 0
+}
+
+list_entries() {
+  declare -A seen=()
+  local full desc mark dir
+  entry() {
+    [[ -n $full && -z ${seen[$full]:-} ]] || return
+    seen[$full]=1
+    mark=$REMOTE_MARK
+    [[ -d $REPOS_DIR/$full/.git ]] && mark=$LOCAL_MARK
+    printf '%s  %s%s\n' "$mark" "$full" "${desc:+   — $desc}"
+  }
+  if (( github )) && [[ -f $REPO_CACHE ]]; then
+    while IFS=$'\t' read -r full desc; do entry; done <"$REPO_CACHE"
+  fi
+  if (( onedev )) && [[ -f $ONEDEV_CACHE ]]; then
+    while IFS=$'\t' read -r full _ desc; do entry; done <"$ONEDEV_CACHE"   # id is never empty
+  fi
+  {
+    for dir in "$REPOS_DIR"/*/*/.git; do
+      [[ $dir == "$REPOS_DIR/$ONEDEV_HOST/"* ]] || echo "$dir"
+    done
+    [[ -n $ONEDEV_HOST && -d $REPOS_DIR/$ONEDEV_HOST ]] && find "$REPOS_DIR/$ONEDEV_HOST" -name .git -prune
+  } | while IFS= read -r dir; do
+    [[ -d $dir ]] || continue
+    full=${dir#"$REPOS_DIR/"}; full=${full%/.git}
+    [[ -n ${seen[$full]:-} ]] || printf '%s  %s   — local\n' "$LOCAL_MARK" "$full"
+  done
+  return 0   # with pipefail, a missing folder above must not cancel the menu
+}
+
+choice=$(build_list | menu --prompt "Repo (or owner/repo) › ") || exit 0
+[[ -n $choice ]] || exit 0
+
+if (( github || onedev )) && [[ $choice == "$CREATE_ENTRY" ]]; then
+  create_repo
+  exit 0
+fi
+
+# A listed entry: strip the marker and description.
+# Anything else was typed: accept owner/repo or a GitHub URL / SSH address, or a OneDev
+# project as host/path, its web URL or its clone address.
+to_repo_name() {
+  local s
+  s=$(sed -E 's/^[[:space:]]+|[[:space:]]+$//g' <<<"$1")
+  if [[ -n $ONEDEV_HOST && $s =~ ^((https?|ssh)://)?([^@/]+@)?${ONEDEV_HOST//./\\.}(:[0-9]+)?/(.+)$ ]]; then
+    s=${BASH_REMATCH[5]%.git}
+    s=${s%%/~*}   # drop /~issues, /~files/... from web URLs
+    s=${s%/}
+    [[ $s =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ && ! /$s/ =~ /\.\.?/ ]] && echo "$ONEDEV_HOST/$s"
+    return
+  fi
+  s=${s#git@github.com:}
+  s=$(sed -E 's#^(https?://)?(www\.)?github\.com/##' <<<"$s")
+  s=$(cut -d/ -f1,2 <<<"$s")   # drop /tree/main, /issues/1, ...
+  s=${s%.git}
+  [[ $s =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ && ! $s =~ /\.\.?$ ]] && echo "$s"
+}
+case $choice in
+  "$LOCAL_MARK  "*|"$REMOTE_MARK  "*)
+    name=${choice#*  }
+    name=${name%%   — *}
+    ;;
+  *) name=$(to_repo_name "$choice") || die "Not a repository: $choice
+Type it as owner/repo${ONEDEV_HOST:+, $ONEDEV_HOST/project} or paste a URL." ;;
+esac
+open_repo "$name"

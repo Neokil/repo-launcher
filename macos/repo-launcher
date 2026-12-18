@@ -1,0 +1,357 @@
+#!/bin/zsh
+# repo-launcher (macOS): pick a GitHub repo in a fuzzy picker (choose), clone it to
+# ~/repos/<owner>/<repo> if it isn't there yet, and open it in VS Code.
+# Can also create new repos. Launched via ~/Applications/Repositories.app (Spotlight).
+#
+# Needs Git, choose (brew install choose-gui), and Visual Studio Code.
+# Sign in to gh to enable GitHub browsing, cloning, and creation.
+setopt nounset pipefail
+
+# Apps started from Spotlight get a bare PATH — add Homebrew.
+[[ -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv)"
+export PATH="/usr/local/bin:$PATH"
+
+REPOS_DIR="${REPOS_DIR:-$HOME/repos}"
+CACHE_DIR="$HOME/Library/Caches/repo-launcher"
+REPO_CACHE="$CACHE_DIR/repos.tsv"     # full_name \t description
+OWNER_CACHE="$CACHE_DIR/owners.txt"   # your login first, then your orgs
+LOCK_DIR="$CACHE_DIR/.lock"
+CREATE_ENTRY="+  Create new repository"
+LOCAL_MARK="●"
+REMOTE_MARK="○"
+CLONE_DEST=""   # set while cloning into a new folder, so "Stop" can clean it up
+
+notify() {
+  osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' \
+    -e 'end run' "Repositories" "$*" >/dev/null 2>&1 || true
+}
+die() {
+  hud_close
+  print -r -- "$1" >&2
+  osascript -e 'on run argv' -e 'display alert (item 1 of argv) message (item 2 of argv) as critical' \
+    -e 'end run' "Repositories" "$1" >/dev/null 2>&1 || true
+  exit 1
+}
+
+# "Stop" in the HUD's stuck dialog sends SIGTERM (git clone gets one too and
+# removes its own half-written checkout); tidy up what's left and quit quietly.
+TRAPTERM() {
+  if [[ -n $CLONE_DEST ]]; then
+    rmdir -- "$CLONE_DEST" "${CLONE_DEST:h}" 2>/dev/null
+  fi
+  hud_close
+  exit 143
+}
+
+# --- progress HUD -------------------------------------------------------------
+# A small floating panel with a spinner, so it's visible that something happens
+# between picking a repo and VS Code showing up. It runs as a separate JXA process
+# and polls a status file ("<message>\t<phase>\t<repo>"):
+#   - deleting the file closes it (done, or an error dialog takes over)
+#   - phase "opened": closes as soon as VS Code shows a new window; if VS Code just
+#     focused an existing window, it says "already open" for a moment, then closes
+#   - no progress for 30s: asks whether to keep waiting or stop (kills this script)
+HUD_FILE=""
+hud() {   # hud <message> [phase] [repo]
+  local new=0
+  if [[ -z $HUD_FILE ]]; then HUD_FILE=$(mktemp "$CACHE_DIR/hud.XXXX"); new=1; fi
+  print -r -- "$1"$'\t'"${2:-}"$'\t'"${3:-}" >"$HUD_FILE.tmp" && mv "$HUD_FILE.tmp" "$HUD_FILE"
+  (( new )) && { osascript -l JavaScript - "$HUD_FILE" "$$" <<<"$HUD_JS" >/dev/null 2>&1 &! }
+  return 0
+}
+hud_close() { [[ -n $HUD_FILE ]] && rm -f "$HUD_FILE"; HUD_FILE=""; }
+
+HUD_JS=$(cat <<'JXA'
+ObjC.import('Cocoa');
+ObjC.import('CoreGraphics');
+
+function run(argv) {
+  const statusFile = argv[0];
+  const launcherPid = parseInt(argv[1], 10);
+  const VSCODE = 'com.microsoft.VSCode';
+  const STUCK_MS = 30000;          // ask after this long without progress
+  const ALREADY_OPEN_MS = 1200;    // VS Code in front, but no new window → already open
+
+  const fm = $.NSFileManager.defaultManager;
+  const sa = Application.currentApplication();
+  sa.includeStandardAdditions = true;
+  const app = $.NSApplication.sharedApplication;
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+  app.finishLaunching;
+
+  // --- window: dark rounded panel, spinner + label -------------------------------
+  const W = 400, H = 64;
+  const vis = $.NSScreen.mainScreen.visibleFrame;
+  const win = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer(
+    $.NSMakeRect(vis.origin.x + (vis.size.width - W) / 2, vis.origin.y + vis.size.height * 0.62, W, H),
+    $.NSWindowStyleMaskBorderless | $.NSWindowStyleMaskNonactivatingPanel,
+    $.NSBackingStoreBuffered, false);
+  win.setOpaque(false);
+  win.setBackgroundColor($.NSColor.clearColor);
+  win.setHasShadow(true);
+  win.setLevel($.NSFloatingWindowLevel);
+  win.setCollectionBehavior($.NSWindowCollectionBehaviorCanJoinAllSpaces);
+  win.setAppearance($.NSAppearance.appearanceNamed($.NSAppearanceNameDarkAqua));
+
+  const fx = $.NSVisualEffectView.alloc.initWithFrame($.NSMakeRect(0, 0, W, H));
+  fx.setMaterial(13);      // NSVisualEffectMaterialHUDWindow
+  fx.setBlendingMode(0);   // behind window
+  fx.setState(1);          // always active
+  fx.setWantsLayer(true);
+  fx.layer.setCornerRadius(16);
+  fx.layer.setMasksToBounds(true);
+  win.setContentView(fx);
+
+  const spin = $.NSProgressIndicator.alloc.initWithFrame($.NSMakeRect(20, (H - 24) / 2, 24, 24));
+  spin.setStyle(1);        // spinning
+  fx.addSubview(spin);
+  spin.startAnimation(null);
+
+  const label = $.NSTextField.labelWithString($(''));
+  label.setFrame($.NSMakeRect(56, (H - 20) / 2, W - 72, 20));
+  label.setFont($.NSFont.systemFontOfSizeWeight(14, 0.23));
+  label.setTextColor($.NSColor.labelColor);
+  label.setLineBreakMode($.NSLineBreakByTruncatingMiddle);
+  fx.addSubview(label);
+  win.orderFrontRegardless;
+
+  // --- helpers --------------------------------------------------------------------
+  const pump = sec => {
+    const ev = app.nextEventMatchingMaskUntilDateInModeDequeue(
+      $.NSEventMaskAny, $.NSDate.dateWithTimeIntervalSinceNow(sec), $.NSDefaultRunLoopMode, true);
+    if (!ev.isNil()) app.sendEvent(ev);
+  };
+  const pause = ms => { const end = Date.now() + ms; while (Date.now() < end) pump(0.05); };
+
+  const vscodeWindows = () => {
+    const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(VSCODE);
+    if (apps.count === 0) return 0;
+    const pid = apps.objectAtIndex(0).processIdentifier;
+    const list = ObjC.deepUnwrap(ObjC.castRefToObject(
+      $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, $.kCGNullWindowID))) || [];
+    return list.filter(w => w.kCGWindowOwnerPID === pid && w.kCGWindowLayer === 0).length;
+  };
+  const vscodeFront = () => {
+    const front = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+    return !front.isNil() && !front.bundleIdentifier.isNil() && front.bundleIdentifier.js === VSCODE;
+  };
+
+  const launcherAlive = () => {
+    try { sa.doShellScript('kill -0 ' + launcherPid); return true; } catch (e) { return false; }
+  };
+  // Terminate the launcher and everything it started (git clone, ...), except us.
+  const stopLauncher = () => {
+    const self = $.NSProcessInfo.processInfo.processIdentifier;
+    try {
+      sa.doShellScript(
+        'kt() { for c in $(pgrep -P "$1"); do [ "$c" = ' + self + ' ] || kt "$c"; done; ' +
+        'kill -TERM "$1" 2>/dev/null; }; kt ' + launcherPid + '; true');
+    } catch (e) {}
+  };
+  // Returns true to keep waiting, false to stop.
+  const askStuck = step => {
+    app.activateIgnoringOtherApps(true);
+    const a = $.NSAlert.alloc.init;
+    a.setMessageText($('This is taking longer than expected'));
+    a.setInformativeText($('Still busy after 30 seconds:\n' + step + '\n\nKeep waiting, or stop?'));
+    a.addButtonWithTitle($('Keep waiting'));
+    a.addButtonWithTitle($('Stop'));
+    return a.runModal === 1000;   // NSAlertFirstButtonReturn
+  };
+
+  // --- main loop ------------------------------------------------------------------
+  let lastKey = null, lastProgress = Date.now(), lastAliveCheck = 0;
+  let windowsBefore = vscodeWindows(), frontSince = 0;
+
+  while (true) {
+    pump(0.1);
+    if (!fm.fileExistsAtPath(statusFile)) break;   // launcher finished or failed
+
+    const raw = $.NSString.stringWithContentsOfFileEncodingError(statusFile, $.NSUTF8StringEncoding, null);
+    const [msg = '', phase = '', repo = ''] = (raw.isNil() ? '' : raw.js).replace(/\n$/, '').split('\t');
+    const now = Date.now();
+    if (msg && msg + '\t' + phase !== lastKey) {   // progress: new step
+      lastKey = msg + '\t' + phase;
+      lastProgress = now;
+      label.setStringValue($(msg));
+      if (phase !== 'opened') windowsBefore = vscodeWindows();
+    }
+
+    if (phase !== 'opened') {
+      // launcher is still working: watch that it's alive and not stuck
+      if (now - lastAliveCheck > 1000) {
+        lastAliveCheck = now;
+        if (!launcherAlive()) break;
+      }
+      if (now - lastProgress > STUCK_MS) {
+        if (askStuck(msg)) { lastProgress = Date.now(); } else { stopLauncher(); break; }
+      }
+      continue;
+    }
+
+    // "opened": the launcher is done, wait for VS Code to show the repo
+    if (vscodeFront() && vscodeWindows() > 0) {
+      if (vscodeWindows() !== windowsBefore) break;           // new window → done
+      if (!frontSince) frontSince = now;
+      if (now - frontSince > ALREADY_OPEN_MS) {               // existing window focused
+        spin.stopAnimation(null);
+        spin.setHidden(true);
+        label.setFrame($.NSMakeRect(20, (H - 20) / 2, W - 36, 20));
+        label.setStringValue($('✓  ' + (repo || 'Repository') + ' is already open'));
+        pause(900);
+        break;
+      }
+    } else {
+      frontSince = 0;
+    }
+    if (now - lastProgress > STUCK_MS) {
+      if (askStuck('Waiting for VS Code to open ' + (repo || 'the repository'))) lastProgress = Date.now();
+      else break;
+    }
+  }
+  win.orderOut(null);
+  fm.removeItemAtPathError(statusFile, null);
+}
+JXA
+)
+# Fuzzy picker; -m returns the typed text when nothing matches (owner/repo or URL).
+menu() { choose -w 80 -n 20 -a -m "$@"; }
+
+for cmd in git choose; do
+  command -v "$cmd" >/dev/null || die "'$cmd' is not installed (brew install ${cmd/choose/choose-gui})"
+done
+[[ -d "/Applications/Visual Studio Code.app" || -d "$HOME/Applications/Visual Studio Code.app" ]] || die "Visual Studio Code is not installed"
+github=0
+if GH_BIN=$(command -v gh) && gh auth status >/dev/null 2>&1; then
+  github=1
+fi
+mkdir -p "$CACHE_DIR" "$REPOS_DIR" || die "Could not create the repository or cache directory"
+
+# Fetch your repos plus every repo of the orgs you belong to, most recently pushed first.
+refresh_cache() {
+  # mkdir is atomic: poor man's flock. Clear a lock left behind by a crash (>10 min old).
+  [[ -n $(find "$LOCK_DIR" -maxdepth 0 -mmin +10 2>/dev/null) ]] && rmdir "$LOCK_DIR"
+  mkdir "$LOCK_DIR" 2>/dev/null || return 0
+  local tmp
+  tmp=$(mktemp "$CACHE_DIR/repos.XXXX")
+  if gh api --paginate \
+       'user/repos?affiliation=owner,organization_member&sort=pushed&per_page=100' \
+       --jq '.[] | [.full_name, (.description // "" | gsub("[\t\n]"; " "))] | @tsv' \
+       >"$tmp"; then
+    mv "$tmp" "$REPO_CACHE"
+  else
+    rm -f "$tmp"
+  fi
+  { gh api user --jq .login && gh api --paginate user/orgs --jq '.[].login'; } \
+    >"$OWNER_CACHE.tmp" && mv "$OWNER_CACHE.tmp" "$OWNER_CACHE"
+  rmdir "$LOCK_DIR"
+}
+
+open_repo() {
+  local name=$1 dest="$REPOS_DIR/$1" err
+  [[ $name == */* && /$name/ != */./* && /$name/ != */../* ]] || die "Invalid repository path: $name"
+  if [[ ! -d $dest/.git ]]; then
+    (( github )) || die "Run 'gh auth login' to clone GitHub repositories"
+    hud "Cloning $name…" cloning "$name"
+    [[ -e $dest ]] || CLONE_DEST=$dest   # only ever clean up a folder we created
+    mkdir -p "${dest:h}"
+    # HTTPS + gh as credential helper (persisted in the clone's config), so it works
+    # without SSH keys. No terminal here: never let git stop to ask a question.
+    if ! err=$(GIT_TERMINAL_PROMPT=0 git clone \
+                 -c "credential.https://github.com.helper=" \
+                 -c "credential.https://github.com.helper=!${(q)GH_BIN} auth git-credential" \
+                 "https://github.com/$name.git" "$dest" 2>&1); then
+      CLONE_DEST=""
+      rmdir "$dest" "${dest:h}" 2>/dev/null   # don't leave empty folders behind
+      print -r -- "$err" >"$CACHE_DIR/last-error.log"
+      die "Clone of $name failed:
+$(grep -vE '^Cloning into' <<<"$err" | head -n 3)"
+    fi
+    CLONE_DEST=""
+  fi
+  hud "Opening $name in VS Code…" opening "$name"
+  open -a "Visual Studio Code" "$dest" || die "Could not open $dest in VS Code"
+  hud "Opening $name in VS Code…" opened "$name"   # HUD closes itself once VS Code shows it
+}
+
+create_repo() {
+  [[ -s $OWNER_CACHE ]] || refresh_cache
+  [[ -s $OWNER_CACHE ]] || die "Could not fetch repository owners from GitHub"
+  local owner name visibility visibility_opts=$'private\npublic' err
+  owner=$(menu -p "Owner" <"$OWNER_CACHE") || exit 0
+  [[ -n $owner ]] || exit 0
+  name=$(menu -e -p "Name for $owner/…" </dev/null) || exit 0
+  name=${name// /-}   # spaces → dashes
+  [[ -n $name ]] || exit 0
+  [[ $name =~ '^[A-Za-z0-9._-]+$' && $name != . && $name != .. ]] || die "Invalid repository name: $name"
+  # 'internal' only exists for organisation repos (Enterprise).
+  [[ $owner != "$(head -n1 "$OWNER_CACHE")" ]] && visibility_opts+=$'\ninternal'
+  visibility=$(menu -p "Visibility" <<<"$visibility_opts") || exit 0
+  [[ -n $visibility ]] || exit 0
+
+  hud "Creating $owner/$name…" creating "$owner/$name"
+  if ! err=$(gh repo create "$owner/$name" "--$visibility" 2>&1); then
+    die "Could not create $owner/$name: ${err##*$'\n'}"
+  fi
+  notify "Created $owner/$name ($visibility)"
+  open_repo "$owner/$name"
+  refresh_cache &!
+}
+
+# First run: nothing cached yet, so fetch synchronously.
+if (( github )) && [[ ! -f $REPO_CACHE ]]; then
+  hud "Fetching your repositories…" fetching
+  refresh_cache
+  hud_close
+  [[ -f $REPO_CACHE ]] || notify "Could not fetch repositories from GitHub"
+elif (( github )); then
+  refresh_cache &!   # keep the list fresh for next time
+fi
+
+# Build the menu: create entry, GitHub repos, then local-only clones.
+# Only "mark  owner/repo" per line, no descriptions: choose fuzzy-matches the whole
+# line, so description text would outrank exact name matches.
+build_list() {
+  if (( github )); then print -r -- "$CREATE_ENTRY"; fi
+  typeset -A seen
+  local full desc mark dir
+  if (( github )) && [[ -f $REPO_CACHE ]]; then
+    while IFS=$'\t' read -r full desc; do
+      seen[$full]=1
+      mark=$REMOTE_MARK
+      [[ -d $REPOS_DIR/$full/.git ]] && mark=$LOCAL_MARK
+      print -r -- "$mark  $full"
+    done <"$REPO_CACHE"
+  fi
+  for dir in "$REPOS_DIR"/*/*/.git(N/); do
+    full=${${dir#"$REPOS_DIR/"}%/.git}
+    [[ -n ${seen[$full]:-} ]] || print -r -- "$LOCAL_MARK  $full"
+  done
+  return 0
+}
+
+choice=$(build_list | menu -p "Repo (or owner/repo, GitHub URL)") || exit 0
+[[ -n $choice ]] || exit 0
+
+if (( github )) && [[ $choice == "$CREATE_ENTRY" ]]; then
+  create_repo
+  exit 0
+fi
+
+# A listed entry: strip the marker.
+# Anything else was typed: accept owner/repo, a GitHub URL, or an SSH clone address.
+to_repo_name() {
+  local s
+  s=$(sed -E 's/^[[:space:]]+|[[:space:]]+$//g' <<<"$1")
+  s=${s#git@github.com:}
+  s=$(sed -E 's#^(https?://)?(www\.)?github\.com/##' <<<"$s")
+  s=$(cut -d/ -f1,2 <<<"$s")   # drop /tree/main, /issues/1, ...
+  s=${s%.git}
+  [[ $s =~ '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$' && $s != */. && $s != */.. ]] && print -r -- "$s"
+}
+case $choice in
+  "$LOCAL_MARK  "*|"$REMOTE_MARK  "*) name=${choice#*  } ;;
+  *) name=$(to_repo_name "$choice") || die "Not a repository: $choice
+Type it as owner/repo or paste a GitHub URL." ;;
+esac
+open_repo "$name"
